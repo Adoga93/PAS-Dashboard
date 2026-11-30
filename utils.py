@@ -3130,3 +3130,258 @@ def ai_mark_board_assignment(assignment_id):
     except Exception as e:
         return False, str(e)
 
+
+# --- PRINCIPAL AUTHENTICATION & PASSWORD MANAGEMENT ---
+import hashlib
+import hmac
+import os
+import secrets as py_secrets
+
+ADMIN_CONFIG_TAB = "Admin_Config"
+
+
+def _hash_secret(plain_text):
+    """Hashes a password or reset code using PBKDF2-HMAC-SHA256 with a random salt."""
+    salt = os.urandom(16)
+    dk = hashlib.pbkdf2_hmac("sha256", str(plain_text).encode("utf-8"), salt, 120_000)
+    return f"pbkdf2_sha256$120000${salt.hex()}${dk.hex()}"
+
+
+def _verify_secret(plain_text, stored_hash):
+    """Verifies a plain text secret against a stored PBKDF2 hash."""
+    try:
+        scheme, iters_s, salt_hex, hash_hex = str(stored_hash).split("$", 3)
+        if scheme != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac(
+            "sha256",
+            str(plain_text).encode("utf-8"),
+            bytes.fromhex(salt_hex),
+            int(iters_s),
+        )
+        return hmac.compare_digest(dk.hex(), hash_hex)
+    except Exception:
+        return False
+
+
+def _get_or_create_admin_config_ws(client):
+    """Returns the Admin_Config worksheet, creating it with headers if missing."""
+    sheet = get_sheet_by_id(client)
+    if not sheet:
+        return None
+    try:
+        return sheet.worksheet(ADMIN_CONFIG_TAB)
+    except Exception:
+        ws = sheet.add_worksheet(title=ADMIN_CONFIG_TAB, rows="50", cols="3")
+        ws.update("A1:B1", [["Key", "Value"]])
+        return ws
+
+
+@st.cache_data(ttl=60)
+def get_admin_config(_client):
+    """Fetches key-value configuration from Admin_Config worksheet."""
+    if not _client:
+        return {}
+    try:
+        ws = _get_or_create_admin_config_ws(_client)
+        if not ws:
+            return {}
+        rows = ws.get_all_values()
+        cfg = {}
+        for row in rows[1:]:
+            if len(row) >= 2 and str(row[0]).strip():
+                cfg[str(row[0]).strip()] = str(row[1]).strip()
+        return cfg
+    except Exception:
+        return {}
+
+
+def _set_admin_config_values(client, updates_dict):
+    """Upserts multiple key-value pairs in Admin_Config and clears its cache."""
+    ws = _get_or_create_admin_config_ws(client)
+    if not ws:
+        return False, "Unable to connect to Google Sheet."
+    try:
+        rows = ws.get_all_values()
+        key_to_row = {}
+        for idx, row in enumerate(rows[1:], start=2):
+            if row and str(row[0]).strip():
+                key_to_row[str(row[0]).strip()] = idx
+
+        for k, v in updates_dict.items():
+            if k in key_to_row:
+                ws.update_cell(key_to_row[k], 2, str(v))
+            else:
+                ws.append_row([str(k), str(v)])
+
+        get_admin_config.clear()
+        return True, "Saved."
+    except Exception as e:
+        return False, str(e)
+
+
+def get_configured_setup_pin():
+    """Reads PRINCIPAL_SETUP_PIN from st.secrets (top-level or nested section) or env vars."""
+    try:
+        pin = st.secrets.get("PRINCIPAL_SETUP_PIN", "")
+        if pin:
+            return str(pin).strip()
+        for val in st.secrets.values():
+            if hasattr(val, "get") and val.get("PRINCIPAL_SETUP_PIN"):
+                return str(val.get("PRINCIPAL_SETUP_PIN")).strip()
+    except Exception:
+        pass
+    return str(os.environ.get("PRINCIPAL_SETUP_PIN", "")).strip()
+
+
+def is_principal_password_set(client):
+    """Returns True if the Principal has already configured a password."""
+    cfg = get_admin_config(client)
+    return bool(cfg.get("principal_password_hash"))
+
+
+def get_masked_principal_email(client):
+    """Returns a masked version of the Principal's recovery email (e.g. p***@gmail.com)."""
+    cfg = get_admin_config(client)
+    email = cfg.get("principal_email", "")
+    if "@" not in email:
+        return ""
+    local, domain = email.split("@", 1)
+    if len(local) <= 2:
+        masked_local = local[0] + "***"
+    else:
+        masked_local = local[0] + "***" + local[-1]
+    return f"{masked_local}@{domain}"
+
+
+def setup_principal_password(client, setup_pin, principal_email, new_password):
+    """Initializes the Principal password and recovery email using the one-time Setup PIN."""
+    expected_pin = get_configured_setup_pin()
+    if not expected_pin:
+        return False, "PRINCIPAL_SETUP_PIN is not configured in Streamlit Secrets."
+    if not hmac.compare_digest(str(setup_pin).strip(), expected_pin):
+        return False, "Invalid One-Time Setup PIN."
+    if is_principal_password_set(client):
+        return False, "Principal password is already set up. Please sign in or use Forgot Password."
+    email_clean = str(principal_email or "").strip()
+    if "@" not in email_clean or "." not in email_clean.split("@", 1)[-1]:
+        return False, "Please enter a valid Principal email address for password resets."
+    if len(str(new_password or "")) < 6:
+        return False, "Password must be at least 6 characters long."
+
+    ok, msg = _set_admin_config_values(client, {
+        "principal_password_hash": _hash_secret(new_password),
+        "principal_email": email_clean,
+        "reset_code_hash": "",
+        "reset_code_expires": "",
+    })
+    if ok:
+        return True, "Principal password created successfully!"
+    return False, f"Failed to save password: {msg}"
+
+
+def verify_principal_password(client, password):
+    """Checks the entered password against the stored Principal password hash."""
+    cfg = get_admin_config(client)
+    stored_hash = cfg.get("principal_password_hash", "")
+    if not stored_hash:
+        return False
+    return _verify_secret(password, stored_hash)
+
+
+def change_principal_password(client, current_password, new_password, new_email=None):
+    """Allows the logged-in Principal to update her password (and optionally recovery email)."""
+    if not verify_principal_password(client, current_password):
+        return False, "Current password is incorrect."
+    if len(str(new_password or "")) < 6:
+        return False, "New password must be at least 6 characters long."
+
+    updates = {"principal_password_hash": _hash_secret(new_password)}
+    if new_email is not None and str(new_email).strip():
+        email_clean = str(new_email).strip()
+        if "@" not in email_clean or "." not in email_clean.split("@", 1)[-1]:
+            return False, "Please enter a valid email address."
+        updates["principal_email"] = email_clean
+
+    ok, msg = _set_admin_config_values(client, updates)
+    if ok:
+        return True, "Principal password updated successfully!"
+    return False, f"Error updating password: {msg}"
+
+
+def send_principal_reset_code(client):
+    """Generates a 6-digit reset code (valid 15 min) and emails it to the Principal's recovery email."""
+    cfg = get_admin_config(client)
+    email = cfg.get("principal_email", "").strip()
+    if not email:
+        return False, "No recovery email is configured for the Principal."
+
+    code = f"{py_secrets.randbelow(1_000_000):06d}"
+    expires_at = (datetime.datetime.utcnow() + datetime.timedelta(minutes=15)).isoformat()
+
+    ok, msg = _set_admin_config_values(client, {
+        "reset_code_hash": _hash_secret(code),
+        "reset_code_expires": expires_at,
+    })
+    if not ok:
+        return False, f"Could not generate reset code: {msg}"
+
+    try:
+        msg_mime = MIMEMultipart("alternative")
+        msg_mime["Subject"] = "PAS Dashboard — Principal Password Reset Code"
+        msg_mime["From"] = f"PAS Dashboard Security <{SENDER_EMAIL}>"
+        msg_mime["To"] = email
+
+        html_body = f"""
+        <div style="font-family: Arial, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 10px;">
+            <h2 style="color: #1e3a8a; margin-top: 0;">🔐 Password Reset Request</h2>
+            <p style="color: #334155; font-size: 14px;">Use the 6-digit verification code below to reset your PAS Principal Dashboard password. This code expires in <strong>15 minutes</strong>.</p>
+            <div style="background: #f1f5f9; border-radius: 8px; padding: 16px; text-align: center; margin: 20px 0;">
+                <span style="font-size: 28px; font-weight: 800; letter-spacing: 6px; color: #0f172a;">{code}</span>
+            </div>
+            <p style="color: #64748b; font-size: 12px;">If you did not request this reset, you can safely ignore this email.</p>
+        </div>
+        """
+        msg_mime.attach(MIMEText(html_body, "html"))
+
+        server = smtplib.SMTP("smtp.gmail.com", 587)
+        server.starttls()
+        server.login(SENDER_EMAIL, SENDER_PASSWORD)
+        server.sendmail(SENDER_EMAIL, email, msg_mime.as_string())
+        server.quit()
+        return True, f"Reset code sent to {get_masked_principal_email(client)}. Check your inbox (and spam folder)."
+    except Exception as e:
+        return False, f"Failed to send reset email: {e}"
+
+
+def reset_principal_password_with_code(client, code, new_password):
+    """Validates the 6-digit email reset code and sets a new Principal password."""
+    cfg = get_admin_config(client)
+    code_hash = cfg.get("reset_code_hash", "")
+    expires_str = cfg.get("reset_code_expires", "")
+
+    if not code_hash or not expires_str:
+        return False, "No active reset code found. Please request a new code."
+
+    try:
+        expires_dt = datetime.datetime.fromisoformat(expires_str)
+        if datetime.datetime.utcnow() > expires_dt:
+            return False, "Reset code has expired. Please request a new code."
+    except Exception:
+        return False, "Invalid reset code state. Please request a new code."
+
+    if not _verify_secret(str(code).strip(), code_hash):
+        return False, "Incorrect reset code."
+
+    if len(str(new_password or "")) < 6:
+        return False, "New password must be at least 6 characters long."
+
+    ok, msg = _set_admin_config_values(client, {
+        "principal_password_hash": _hash_secret(new_password),
+        "reset_code_hash": "",
+        "reset_code_expires": "",
+    })
+    if ok:
+        return True, "Password reset successfully! Welcome back."
+    return False, f"Error resetting password: {msg}"
+

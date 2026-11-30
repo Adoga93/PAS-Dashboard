@@ -948,8 +948,121 @@ if portal_mode == "teacher" or teacher_param:
     st.stop() # CRITICAL: Teacher cannot view or execute admin dashboard
 
 
+# --- PRINCIPAL / ADMIN AUTHENTICATION GATE ---
+if client and not st.session_state.get("principal_authenticated", False):
+    st.markdown("""
+    <style>
+        [data-testid="stSidebar"] { display: none; }
+    </style>
+    """, unsafe_allow_html=True)
+
+    _, auth_col, _ = st.columns([1, 1.4, 1])
+    with auth_col:
+        if not utils.is_principal_password_set(client):
+            st.markdown("## 🔐 Principal First-Time Setup")
+            st.caption("Set your own Principal password to lock the main dashboard. Teachers can still use their personal portal links.")
+
+            if not utils.get_configured_setup_pin():
+                st.warning(
+                    "⚠️ **Setup PIN not configured yet.**\n\n"
+                    "Add `PRINCIPAL_SETUP_PIN = \"your-one-time-pin\"` in **Streamlit Cloud → App Settings → Secrets** "
+                    "to enable first-time Principal password creation."
+                )
+            else:
+                with st.form("principal_first_setup_form"):
+                    setup_pin = st.text_input("One-Time Setup PIN", type="password", help="Enter the setup PIN provided by your administrator.")
+                    p_email = st.text_input("Principal Recovery Email", placeholder="principal@example.com", help="Used only to send a 6-digit reset code if you forget your password.")
+                    p_pass1 = st.text_input("Choose Your Password", type="password", help="Minimum 6 characters.")
+                    p_pass2 = st.text_input("Confirm Password", type="password")
+                    if st.form_submit_button("✅ Create Password & Unlock Dashboard", use_container_width=True, type="primary"):
+                        if p_pass1 != p_pass2:
+                            st.error("Passwords do not match.")
+                        else:
+                            ok_setup, msg_setup = utils.setup_principal_password(client, setup_pin, p_email, p_pass1)
+                            if ok_setup:
+                                st.session_state["principal_authenticated"] = True
+                                st.success(msg_setup)
+                                time.sleep(0.5)
+                                st.rerun()
+                            else:
+                                st.error(msg_setup)
+        else:
+            st.markdown("## 🔐 Principal Dashboard Login")
+            st.caption("Restricted to the Principal. Teachers should use their personal Teacher Portal link.")
+
+            login_tab, reset_tab = st.tabs(["🔑 Sign In", "📧 Forgot Password"])
+
+            with login_tab:
+                with st.form("principal_login_form"):
+                    entered_pw = st.text_input("Principal Password", type="password")
+                    if st.form_submit_button("🔓 Unlock Dashboard", use_container_width=True, type="primary"):
+                        if utils.verify_principal_password(client, entered_pw):
+                            st.session_state["principal_authenticated"] = True
+                            st.rerun()
+                        else:
+                            st.error("Incorrect password. Please try again.")
+
+            with reset_tab:
+                masked_email = utils.get_masked_principal_email(client)
+                if masked_email:
+                    st.info(f"A 6-digit reset code will be sent to **{masked_email}**.")
+                else:
+                    st.warning("No recovery email is set. Please contact your administrator.")
+
+                if st.button("📨 Send 6-Digit Reset Code", use_container_width=True):
+                    with st.spinner("Sending reset code..."):
+                        ok_send, msg_send = utils.send_principal_reset_code(client)
+                        if ok_send:
+                            st.success(msg_send)
+                        else:
+                            st.error(msg_send)
+
+                with st.form("principal_reset_form"):
+                    r_code = st.text_input("6-Digit Reset Code", max_chars=6)
+                    r_pw1 = st.text_input("New Password", type="password", help="Minimum 6 characters.")
+                    r_pw2 = st.text_input("Confirm New Password", type="password")
+                    if st.form_submit_button("✅ Reset Password & Sign In", use_container_width=True, type="primary"):
+                        if r_pw1 != r_pw2:
+                            st.error("New passwords do not match.")
+                        else:
+                            ok_rst, msg_rst = utils.reset_principal_password_with_code(client, r_code, r_pw1)
+                            if ok_rst:
+                                st.session_state["principal_authenticated"] = True
+                                st.success(msg_rst)
+                                time.sleep(0.5)
+                                st.rerun()
+                            else:
+                                st.error(msg_rst)
+
+    st.stop()
+
+
 # --- SIDEBAR ---
 st.sidebar.title("PAS Tutors")
+if client and st.session_state.get("principal_authenticated", False):
+    if st.sidebar.button("🔒 Lock Dashboard", use_container_width=True):
+        st.session_state["principal_authenticated"] = False
+        st.rerun()
+    with st.sidebar.expander("🔑 Principal Password & Recovery"):
+        curr_masked = utils.get_masked_principal_email(client)
+        if curr_masked:
+            st.caption(f"Recovery email: `{curr_masked}`")
+        with st.form("change_principal_pw_form"):
+            cur_pw = st.text_input("Current Password", type="password")
+            new_pw1 = st.text_input("New Password", type="password")
+            new_pw2 = st.text_input("Confirm New Password", type="password")
+            upd_email = st.text_input("Update Recovery Email (optional)", placeholder="Leave blank to keep current")
+            if st.form_submit_button("💾 Save Password", use_container_width=True):
+                if new_pw1 != new_pw2:
+                    st.error("New passwords do not match.")
+                else:
+                    ok_chg, msg_chg = utils.change_principal_password(
+                        client, cur_pw, new_pw1, new_email=upd_email if upd_email.strip() else None
+                    )
+                    if ok_chg:
+                        st.success(msg_chg)
+                    else:
+                        st.error(msg_chg)
 st.sidebar.markdown("---")
 
 if st.sidebar.button("🔄 Sync with Database (Refresh)"):
